@@ -282,6 +282,7 @@ dependencies = [
  "bindgen",
  "bitflags",
  "cfg-if",
+ "io-uring 0.7.11 (registry+https://github.com/rust-lang/crates.io-index)",
  "libc",
  "sc",
  "slab",
@@ -289,11 +290,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-uring"
+version = "0.7.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdd7bddefd0a8833b88a4b68f90dae22c7450d11b354198baee3874fd811b344"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "io-uring-bench"
 version = "0.1.0"
 dependencies = [
  "criterion",
- "io-uring",
+ "io-uring 0.7.11",
  "tempfile",
 ]
 
@@ -302,7 +314,7 @@ name = "io-uring-test"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "io-uring",
+ "io-uring 0.7.11",
  "libc",
  "once_cell",
  "socket2",

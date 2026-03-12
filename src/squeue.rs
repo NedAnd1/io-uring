@@ -375,6 +375,42 @@ impl EntryMarker for Entry {
     const BUILD_FLAGS: u32 = 0;
 }
 
+impl From<Entry> for io_uring_0::squeue::Entry {
+    #[inline(always)]
+    fn from(value: Entry) -> Self {
+        unsafe { std::mem::transmute(value) }
+    }
+}
+
+impl Into<Entry> for io_uring_0::squeue::Entry {
+    #[inline(always)]
+    fn into(self) -> Entry {
+        unsafe { std::mem::transmute(self) }
+    }
+}
+
+pub trait AsNew<T> {
+    fn as_new(self) -> T;
+}
+
+pub trait AsOld<T> {
+    fn as_old(self) -> T;
+}
+
+impl AsOld<io_uring_0::squeue::Entry> for Entry {
+    #[inline(always)]
+    fn as_old(self) -> io_uring_0::squeue::Entry {
+        unsafe { std::mem::transmute(self) }
+    }
+}
+
+impl AsNew<Entry> for io_uring_0::squeue::Entry {
+    #[inline(always)]
+    fn as_new(self) -> Entry {
+        unsafe { std::mem::transmute(self) }
+    }
+}
+
 impl Clone for Entry {
     #[inline(always)]
     fn clone(&self) -> Entry {

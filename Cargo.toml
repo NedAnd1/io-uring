@@ -25,6 +25,7 @@ io_safety = []
 [dependencies]
 bitflags = "2"
 cfg-if = "1"
+io-uring-0 = { package = "io-uring", version = "0.7.11" }
 
 libc = { version = "0.2.98", default-features = false }
 sc = { version = "0.2", optional = true }

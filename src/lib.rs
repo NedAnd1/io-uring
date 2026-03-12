@@ -86,6 +86,52 @@ where
     memory: ManuallyDrop<MemoryMap>,
 }
 
+/// unused 
+#[allow(dead_code)]
+struct IoUring0<S = squeue::Entry, C = cqueue::Entry>
+where
+    S: squeue::EntryMarker,
+    C: cqueue::EntryMarker,
+{
+    sq: squeue::Inner<S>,
+    cq: cqueue::Inner<C>,
+    fd: OwnedFd,
+    params: Parameters,
+    memory: ManuallyDrop<MemoryMap>,
+}
+
+#[allow(dead_code)]
+const MAINTAINS_STRUCTURE: bool = {
+    use core::mem::offset_of;
+    use core::mem::size_of;
+
+    if offset_of!(IoUring, sq) != offset_of!(IoUring0, sq) {
+        panic!("io-uring sq field offset was changed");
+    }
+
+    if offset_of!(IoUring, cq) != offset_of!(IoUring0, cq) {
+        panic!("io-uring sq field offset was changed");
+    }
+
+    if offset_of!(IoUring, params) != offset_of!(IoUring0, params) {
+        panic!("io-uring params field offset was changed");
+    }
+
+    if offset_of!(IoUring, memory) != offset_of!(IoUring0, memory) {
+        panic!("io-uring memory field offset was changed");
+    }
+
+    if offset_of!(IoUring, fd.owned) != offset_of!(IoUring0, fd) {
+        panic!("io-uring fd field offset was changed");
+    }
+
+    if size_of::<IoUring>() != size_of::<IoUring0>() {
+        panic!("size of io-uring structure was changed");
+    }
+
+    true
+};
+
 #[allow(dead_code)]
 struct MemoryMap {
     sq_mmap: Mmap,
