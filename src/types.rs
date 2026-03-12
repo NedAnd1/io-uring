@@ -4,11 +4,7 @@ pub(crate) mod sealed {
     use super::{Fd, Fixed};
     use std::os::unix::io::RawFd;
 
-    #[derive(Debug)]
-    pub enum Target {
-        Fd(RawFd),
-        Fixed(u32),
-    }
+    pub type Target = super::FixedOrFd;
 
     pub trait UseFd: Sized {
         fn into(self) -> RawFd;
@@ -35,7 +31,14 @@ pub(crate) mod sealed {
     impl UseFixed for Fixed {
         #[inline]
         fn into(self) -> Target {
-            Target::Fixed(self.0)
+            Target::Fixed(self)
+        }
+    }
+
+    impl<T: Into<Target> + Sized> UseFixed for T {
+        #[inline]
+        fn into(self) -> Target {
+            self.into()
         }
     }
 }
@@ -46,7 +49,7 @@ use bitflags::bitflags;
 use std::convert::TryFrom;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{RawFd, AsFd, AsRawFd};
 
 #[deprecated]
 pub type RwFlags = u32;
@@ -86,6 +89,30 @@ pub struct Fd(pub RawFd);
 #[derive(Debug, Clone, Copy)]
 #[repr(transparent)]
 pub struct Fixed(pub u32);
+
+#[derive(Debug)]
+pub enum FixedOrFd {
+    Fd(RawFd),
+    Fixed(Fixed),
+}
+
+pub trait AsFixedOrFd {
+    fn as_fixed_or_fd(&self) -> FixedOrFd;
+}
+
+impl<T: AsFd> AsFixedOrFd for T {
+    #[inline]
+    fn as_fixed_or_fd(&self) -> FixedOrFd {
+        FixedOrFd::Fd(self.as_fd().as_raw_fd())
+    }
+}
+
+impl AsFixedOrFd for Fixed {
+    #[inline]
+    fn as_fixed_or_fd(&self) -> FixedOrFd {
+        FixedOrFd::Fixed(*self)
+    }
+}
 
 bitflags! {
     /// Options for [`Timeout`](super::Timeout).
@@ -658,7 +685,7 @@ impl CancelBuilder {
             .as_ref()
             .map(|target| match *target {
                 sealed::Target::Fd(fd) => fd,
-                sealed::Target::Fixed(idx) => idx as i32,
+                sealed::Target::Fixed(idx) => idx.0.cast_signed(),
             })
             .unwrap_or(-1)
     }

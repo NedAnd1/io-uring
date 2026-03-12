@@ -1,9 +1,10 @@
 //! Some register syscall related types or parameters.
 
-use std::os::unix::io::RawFd;
-use std::{fmt, io};
+use std::os::unix::io::{RawFd, AsRawFd};
+use std::{fmt, io, mem};
 
 use crate::sys;
+use crate::util::OwnedFd;
 
 pub(crate) fn execute(
     fd: RawFd,
@@ -134,6 +135,96 @@ impl Restriction {
 /// File descriptors can be skipped if they are set to `SKIP_FILE`.
 /// Skipping an fd will not touch the file associated with the previous fd at that index.
 pub const SKIP_FILE: RawFd = sys::IORING_REGISTER_FILES_SKIP;
+
+pub struct RingReg<'a> {
+    owner: &'a OwnedFd,
+    reg_ring_fd: RegRingFd,
+}
+
+impl<'a> RingReg<'a> {
+    pub(crate) fn new(owner: &'a OwnedFd, subject: RawFd) -> io::Result<Self> {
+        let reg_ring_fd = RegRingFd::register(owner, subject)?;
+        Ok(Self {
+            owner,
+            reg_ring_fd,
+        })
+    }
+}
+
+impl Drop for RingReg<'_> {
+    fn drop(&mut self) {
+        let _ = mem::take(&mut self.reg_ring_fd).unregister(self.owner);
+    }
+}
+
+pub(crate) struct RegRingFd(i32);
+
+thread_local! {
+    static REG_MAP: std::cell::RefCell<std::collections::HashMap<RawFd, std::collections::HashSet<i32>>> = Default::default();
+}
+
+impl RegRingFd {
+    pub(crate) fn register(owner: &OwnedFd, subject: RawFd) -> io::Result<Self> {
+        let ru = sys::io_uring_rsrc_update {
+            offset: u32::MAX,
+            resv: 0,
+            data: subject.cast_unsigned().into(),
+        };
+        execute(
+            owner.as_raw_fd(),
+            sys::IORING_REGISTER_RING_FDS,
+            <*const _>::cast(&ru),
+            1,
+        )?;
+        let reg_ring_fd = ru.offset
+            .try_into()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        REG_MAP.with(|map_cell| {
+            map_cell.borrow_mut().entry(owner.as_raw_fd()).or_default().insert(reg_ring_fd);
+        });
+        Ok(Self(reg_ring_fd))
+    }
+
+    #[inline]
+    pub(crate) fn as_inner(&self) -> Option<i32> {
+        if self.0 < 0 {
+            None
+        } else {
+            Some(self.0)
+        }
+    }
+
+    pub(crate) fn unregister(self, owner: &OwnedFd) -> io::Result<()> {
+        if let Some(reg_ring_fd) = self.as_inner() {
+            if REG_MAP.with(|map_cell| {
+                map_cell.borrow_mut().get_mut(&owner.as_raw_fd()).map(|m| m.remove(&reg_ring_fd)).unwrap_or_default() == false
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Ring with registration index {reg_ring_fd} was not previously registered with owner ring fd {}", owner.as_raw_fd()),
+                ));
+            }
+            let ru = sys::io_uring_rsrc_update {
+                offset: reg_ring_fd.cast_unsigned(),
+                resv: 0,
+                data: 0,
+            };
+            execute(
+                owner.as_raw_fd(),
+                sys::IORING_UNREGISTER_RING_FDS,
+                <*const _>::cast(&ru),
+                1,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for RegRingFd {
+    fn default() -> Self {
+        Self(-1)
+    }
+}
 
 #[test]
 fn test_probe_layout() {

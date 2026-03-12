@@ -2,10 +2,10 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic;
 use std::{io, mem, ptr};
 
-use crate::register::{execute, Probe};
+use crate::register::{execute, Probe, RingReg};
 use crate::sys;
 use crate::types::{CancelBuilder, Timespec};
-use crate::util::{cast_ptr, OwnedFd};
+use crate::util::{cast_ptr, RawOrRegFd, AsRawOrRegFd, RingFd};
 use crate::Parameters;
 use bitflags::bitflags;
 
@@ -50,7 +50,7 @@ bitflags!(
 /// io_uring supports both directly performing I/O on buffers and file descriptors and registering
 /// them beforehand. Registering is slow, but it makes performing the actual I/O much faster.
 pub struct Submitter<'a> {
-    fd: &'a OwnedFd,
+    fd: &'a RingFd,
     params: &'a Parameters,
 
     sq_head: *const atomic::AtomicU32,
@@ -61,7 +61,7 @@ pub struct Submitter<'a> {
 impl<'a> Submitter<'a> {
     #[inline]
     pub(crate) const fn new(
-        fd: &'a OwnedFd,
+        fd: &'a RingFd,
         params: &'a Parameters,
         sq_head: *const atomic::AtomicU32,
         sq_tail: *const atomic::AtomicU32,
@@ -96,9 +96,10 @@ impl<'a> Submitter<'a> {
     }
 
     /// CQ ring is overflown
-    fn sq_cq_overflow(&self) -> bool {
+    #[inline]
+    fn sq_cq_overflow_or_taskrun(&self) -> bool {
         unsafe {
-            (*self.sq_flags).load(atomic::Ordering::Relaxed) & sys::IORING_SQ_CQ_OVERFLOW != 0
+            (*self.sq_flags).load(atomic::Ordering::Relaxed) & (sys::IORING_SQ_CQ_OVERFLOW | sys::IORING_SQ_TASKRUN) != 0
         }
     }
 
@@ -113,22 +114,28 @@ impl<'a> Submitter<'a> {
     /// # Safety
     ///
     /// This provides a raw interface so developer must ensure that parameters are correct.
+    #[inline]
     pub unsafe fn enter<T: Sized>(
         &self,
         to_submit: u32,
         min_complete: u32,
-        flag: u32,
+        mut flags: EnterFlags,
         arg: Option<&T>,
     ) -> io::Result<usize> {
-        let arg = arg
-            .map(|arg| cast_ptr(arg).cast())
-            .unwrap_or_else(ptr::null);
+        let arg = std::mem::transmute::<Option<&T>, *const T>(arg).cast();
         let size = mem::size_of::<T>();
+        let fd = match self.fd.as_raw_or_reg_fd() {
+            RawOrRegFd::Raw(fd) => fd,
+            RawOrRegFd::Reg(fd) => {
+                flags |= EnterFlags::REGISTERED_RING;
+                fd
+            },
+        };
         sys::io_uring_enter(
-            self.fd.as_raw_fd(),
+            fd,
             to_submit,
             min_complete,
-            flag,
+            flags.bits(),
             arg,
             size,
         )
@@ -138,54 +145,19 @@ impl<'a> Submitter<'a> {
     /// Submit all queued submission queue events to the kernel.
     #[inline]
     pub fn submit(&self) -> io::Result<usize> {
-        self.submit_and_wait(0)
+        self.submit_and_wait_auto(0)
+    }
+
+    #[inline]
+    pub fn submit_and_wait_auto(&self, desired_completions: usize) -> io::Result<usize> {
+        self.submit_and_wait_with_args(desired_completions, false, None)
     }
 
     /// Submit all queued submission queue events to the kernel and wait for at least `want`
     /// completion events to complete.
-    pub fn submit_and_wait(&self, want: usize) -> io::Result<usize> {
-        let len = self.sq_len();
-        let mut flags = EnterFlags::empty();
-
-        // This logic suffers from the fact the sq_cq_overflow and sq_need_wakeup
-        // each cause an atomic load of the same variable, self.sq_flags.
-        // In the hottest paths, when a server is running with sqpoll,
-        // this is going to be hit twice, when once would be sufficient.
-        // However, consider that the `SeqCst` barrier required for interpreting
-        // the IORING_ENTER_SQ_WAKEUP bit is required in all paths where sqpoll
-        // is setup when consolidating the reads.
-
-        let sq_cq_overflow = self.sq_cq_overflow();
-
-        // When IORING_FEAT_NODROP is enabled and CQ overflows, the kernel buffers
-        // completion events internally but doesn't automatically flush them when
-        // CQ space becomes available. We must explicitly call io_uring_enter()
-        // to flush these buffered events, even with SQPOLL enabled.
-        //
-        // Without this, completions remain stuck in kernel's internal buffer
-        // after draining CQ, causing missing completion notifications.
-        let need_syscall_for_overflow = sq_cq_overflow && self.params.is_feature_nodrop();
-
-        if want > 0 || self.params.is_setup_iopoll() || sq_cq_overflow {
-            flags.insert(EnterFlags::GETEVENTS);
-        }
-
-        if self.params.is_setup_sqpoll() {
-            // See discussion in [`SubmissionQueue::need_wakeup`].
-            atomic::fence(atomic::Ordering::SeqCst);
-            if self.sq_need_wakeup() {
-                flags.insert(EnterFlags::SQ_WAKEUP);
-            } else if want == 0 && !need_syscall_for_overflow {
-                // The kernel thread is polling and hasn't fallen asleep, so we don't need to tell
-                // it to process events or wake it up
-
-                // However, if the CQ ring is overflown, we need to tell the kernel to process events
-                // by calling io_uring_enter with the IORING_ENTER_GETEVENTS flag.
-                return Ok(len);
-            }
-        }
-
-        unsafe { self.enter::<libc::sigset_t>(len as _, want as _, flags.bits(), None) }
+    #[inline]
+    pub fn submit_and_wait_for_completions(&self, min_completions: usize) -> io::Result<usize> {
+        self.submit_and_wait_with_args(min_completions, true, None)
     }
 
     /// Submit all queued submission queue events to the kernel and wait for at least `want`
@@ -193,39 +165,59 @@ impl<'a> Submitter<'a> {
     ///
     /// You can specify a set of signals to mask and a timeout for operation, see
     /// [`SubmitArgs`](types::SubmitArgs) for more details
+    #[inline]
+    pub fn submit_and_wait_with_args(
+        &self,
+        desired_completions: usize,
+        always_get_completions: bool,
+        args: Option<&types::SubmitArgs<'_, '_>>,
+    ) -> io::Result<usize> {
+        let len = self.sq_len();
+        let mut flags = if args.is_none() { EnterFlags::empty() } else { EnterFlags::EXT_ARG };
+        if self.needs_enter(len, always_get_completions, desired_completions, &mut flags) {
+            unsafe { self.enter(len as _, desired_completions as _, flags, args) }
+        } else {
+            Ok(len)
+        }
+    }
+
+    #[inline]
+    fn needs_enter(&self, submit_count: usize, always_get_events: bool, desired_events: usize, flags: &mut EnterFlags) -> bool {
+        let sq_needs_enter = if !self.params.is_setup_sqpoll() {
+            submit_count > 0
+        } else {
+            atomic::fence(atomic::Ordering::SeqCst);
+            if self.sq_need_wakeup() {
+                *flags |= EnterFlags::SQ_WAKEUP;
+                true
+            } else {
+                false
+            }
+        };
+        let cq_needs_enter = always_get_events || desired_events > 0 || self.params.is_setup_iopoll_and_not_sqpoll() || self.sq_cq_overflow_or_taskrun();
+        if cq_needs_enter {
+            *flags |= EnterFlags::GETEVENTS;
+        }
+        sq_needs_enter || cq_needs_enter
+    }
+
+    #[deprecated]
+    pub fn submit_and_wait(&self, want: usize) -> io::Result<usize> {
+        self.submit_and_wait_auto(want)
+    }
+
+    #[deprecated]
     pub fn submit_with_args(
         &self,
         want: usize,
         args: &types::SubmitArgs<'_, '_>,
     ) -> io::Result<usize> {
-        let len = self.sq_len();
-        let mut flags = EnterFlags::EXT_ARG;
-
-        let sq_cq_overflow = self.sq_cq_overflow();
-        let need_syscall = sq_cq_overflow & self.params.is_feature_nodrop();
-
-        if want > 0 || self.params.is_setup_iopoll() || sq_cq_overflow {
-            flags.insert(EnterFlags::GETEVENTS);
-        }
-
-        if self.params.is_setup_sqpoll() {
-            // See discussion in [`SubmissionQueue::need_wakeup`].
-            atomic::fence(atomic::Ordering::SeqCst);
-            if self.sq_need_wakeup() {
-                flags.insert(EnterFlags::SQ_WAKEUP);
-            } else if want == 0 && !need_syscall {
-                // The kernel thread is polling and hasn't fallen asleep, so we don't need to tell
-                // it to process events or wake it up
-                return Ok(len);
-            }
-        }
-
-        unsafe { self.enter(len as _, want as _, flags.bits(), Some(args)) }
+        self.submit_and_wait_with_args(want, false, Some(args))
     }
 
     /// Wait for the submission queue to have free entries.
     pub fn squeue_wait(&self) -> io::Result<usize> {
-        unsafe { self.enter::<libc::sigset_t>(0, 0, EnterFlags::SQ_WAIT.bits(), None) }
+        unsafe { self.enter::<libc::sigset_t>(0, 0, EnterFlags::SQ_WAIT, None) }
     }
 
     /// Register in-memory fixed buffers for I/O with the kernel. You can use these buffers with the
@@ -409,6 +401,10 @@ impl<'a> Submitter<'a> {
             fds.len() as _,
         )?;
         Ok(ret as _)
+    }
+
+    pub fn register_ring_fd(&self, ring_fd: RawFd) -> io::Result<RingReg<'a>> {
+        RingReg::new(&self.fd.owned, ring_fd)
     }
 
     /// Register an eventfd created by [`eventfd`](libc::eventfd) with the io_uring instance.
@@ -754,3 +750,4 @@ impl<'a> Submitter<'a> {
         .map(drop)
     }
 }
+

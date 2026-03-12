@@ -62,11 +62,11 @@ use std::{cmp, io, mem};
 use std::os::unix::io::{AsFd, BorrowedFd};
 
 pub use cqueue::CompletionQueue;
-pub use register::Probe;
+pub use register::{Probe, RingReg};
 pub use squeue::SubmissionQueue;
 pub use submit::EnterFlags;
 pub use submit::Submitter;
-use util::{Mmap, OwnedFd};
+use util::{Mmap, OwnedFd, RingFd};
 
 /// IoUring instance
 ///
@@ -81,8 +81,8 @@ where
 {
     sq: squeue::Inner<S>,
     cq: cqueue::Inner<C>,
-    fd: OwnedFd,
     params: Parameters,
+    fd: RingFd,
     memory: ManuallyDrop<MemoryMap>,
 }
 
@@ -211,6 +211,8 @@ impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> IoUring<S, C> {
 
         let (mm, sq, cq) = unsafe { setup_queue(&fd, &p)? };
 
+        let fd = RingFd::from(fd);
+
         Ok(IoUring {
             sq,
             cq,
@@ -248,8 +250,15 @@ impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> IoUring<S, C> {
     /// Initiate and/or complete asynchronous I/O. See [`Submitter::submit_and_wait`] for more
     /// details.
     #[inline]
+    pub fn submit_and_wait_for_completions(&self, min_completions: usize) -> io::Result<usize> {
+        self.submitter().submit_and_wait_for_completions(min_completions)
+    }
+
+    /// Initiate and/or complete asynchronous I/O. See [`Submitter::submit_and_wait`] for more
+    /// details.
+    #[deprecated]
     pub fn submit_and_wait(&self, want: usize) -> io::Result<usize> {
-        self.submitter().submit_and_wait(want)
+        self.submitter().submit_and_wait_auto(want)
     }
 
     /// Get the submitter, submission queue and completion queue of the io_uring instance. This can
@@ -308,6 +317,11 @@ impl<S: squeue::EntryMarker, C: cqueue::EntryMarker> IoUring<S, C> {
     #[inline]
     pub unsafe fn completion_shared(&self) -> CompletionQueue<'_, C> {
         self.cq.borrow_shared()
+    }
+
+    #[inline]
+    pub fn cqueue_is_empty(&self) -> bool {
+        self.cq.is_empty()
     }
 }
 
@@ -484,6 +498,10 @@ impl Parameters {
     /// Whether a kernel thread is performing queue polling. Enabled with [`Builder::setup_sqpoll`].
     pub fn is_setup_sqpoll(&self) -> bool {
         self.0.flags & sys::IORING_SETUP_SQPOLL != 0
+    }
+
+    pub fn is_setup_iopoll_and_not_sqpoll(&self) -> bool {
+        self.0.flags & (sys::IORING_SETUP_SQPOLL | sys::IORING_SETUP_IOPOLL) == sys::IORING_SETUP_IOPOLL
     }
 
     /// Whether waiting for completion events is done with a busy loop instead of using IRQs.

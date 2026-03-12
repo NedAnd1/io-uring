@@ -1,7 +1,8 @@
 use std::num::NonZeroU32;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{RawFd, AsRawFd};
 use std::sync::atomic;
-use std::{io, ptr};
+use std::{io, ptr, mem};
+use crate::register::RegRingFd;
 
 pub(crate) mod private {
     /// Private trait that we use as a supertrait of `EntryMarker` to prevent it from being
@@ -146,5 +147,53 @@ pub(crate) const fn unwrap_nonzero(t: Option<NonZeroU32>) -> NonZeroU32 {
     match t {
         Some(v) => v,
         None => [][1],
+    }
+}
+
+pub(crate) enum RawOrRegFd {
+    Raw(RawFd),
+    Reg(i32),
+}
+
+pub(crate) trait AsRawOrRegFd {
+    fn as_raw_or_reg_fd(&self) -> RawOrRegFd;
+}
+
+pub(crate) struct RingFd {
+    pub(crate) owned: OwnedFd,
+    reg: RegRingFd,
+}
+
+impl From<OwnedFd> for RingFd {
+    fn from(owned: OwnedFd) -> RingFd {
+        let reg = RegRingFd::register(&owned, owned.as_raw_fd()).unwrap_or_default();
+        Self {
+            owned,
+            reg,
+        }
+    }
+}
+
+impl AsRawFd for RingFd {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.owned.as_raw_fd()
+    }
+}
+
+impl AsRawOrRegFd for RingFd {
+    #[inline]
+    fn as_raw_or_reg_fd(&self) -> RawOrRegFd {
+        if let Some(reg_fd) = self.reg.as_inner() {
+            RawOrRegFd::Reg(reg_fd)
+        } else {
+            RawOrRegFd::Raw(self.owned.as_raw_fd())
+        }
+    }
+}
+
+impl Drop for RingFd {
+    fn drop(&mut self) {
+        let _ = mem::take(&mut self.reg).unregister(&self.owned);
     }
 }
