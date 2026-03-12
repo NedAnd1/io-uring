@@ -73,11 +73,26 @@ impl<E: EntryMarker> Inner<E> {
         }
     }
 
+    #[inline(always)]
+    fn head(&self) -> u32 {
+        unsafe { unsync_load(self.head) }
+    }
+
+    #[inline(always)]
+    fn tail(&self) -> u32 {
+        unsafe { (*self.tail).load(atomic::Ordering::Acquire) }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tail() == self.head()
+    }
+
     #[inline]
     pub(crate) unsafe fn borrow_shared(&self) -> CompletionQueue<'_, E> {
         CompletionQueue {
-            head: unsync_load(self.head),
-            tail: (*self.tail).load(atomic::Ordering::Acquire),
+            head: self.head(),
+            tail: self.tail(),
             queue: self,
         }
     }

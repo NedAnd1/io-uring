@@ -16,7 +16,7 @@ macro_rules! assign_fd {
         match $opfd {
             sealed::Target::Fd(fd) => $sqe.fd = fd,
             sealed::Target::Fixed(idx) => {
-                $sqe.fd = idx as _;
+                $sqe.fd = idx.cast_signed();
                 $sqe.flags |= crate::squeue::Flags::FIXED_FILE.bits();
             }
         }
@@ -1215,7 +1215,7 @@ opcode! {
             sealed::Target::Fd(fd) => fd,
             sealed::Target::Fixed(idx) => {
                 flags |= sys::SPLICE_F_FD_IN_FIXED;
-                idx as _
+                idx.cast_signed()
             }
         };
 
@@ -1303,7 +1303,7 @@ opcode! {
             sealed::Target::Fd(fd) => fd,
             sealed::Target::Fixed(idx) => {
                 flags |= sys::SPLICE_F_FD_IN_FIXED;
-                idx as _
+                idx.cast_signed()
             }
         };
 
